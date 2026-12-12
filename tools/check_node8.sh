@@ -9,7 +9,7 @@ self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 cd "$(dirname "$self")/.."
 IMAGE=${NODE8_IMAGE:-node:8-alpine}
 FILES=${NODE8_FILES:-$(ls native/st-govideo-d/*.js kit/tools/oapgen/gen.js apps/st_go_video/*.js kit/runtime/*.js | grep -v '^native/st-govideo-d/thumb\.js$')}
-NEWER='\.rmSync\(|\.replaceAll\(|\.matchAll\(|\.flatMap\(|\.flat\(|Object\.fromEntries|Promise\.allSettled|globalThis|\(\?<[=!]'
+NEWER='\.finally\(|\.rmSync\(|\.replaceAll\(|\.matchAll\(|\.flatMap\(|\.flat\(|Object\.fromEntries|Promise\.allSettled|globalThis|\(\?<[=!]'
 
 if [ "${1:-}" = --self-test ]; then
     t=$(mktemp -d "$PWD/.node8-XXXXXX"); trap 'rm -rf "$t"' EXIT

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Go Video fetcher. Uses RideTube's MGYI writer and a local FFmpeg demuxer.
+"""Go Video fetcher. Uses RideTube's MGYI writer.
 
-VK commonly exposes combined A/V streams, unlike YouTube's separate tracks.
-Download one authorized stream, demux H.264 without decoding video, prepare AAC
+First choice: VK's separate H.264 and AAC tracks, copied without FFmpeg.
+Otherwise one combined A/V file through a local FFmpeg demuxer, its sound prepared
 for BMW MediaPlayer. All helpers run as the service's dedicated network uid.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -16,6 +19,8 @@ import struct
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
 import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ytfetch as base
@@ -77,6 +82,279 @@ def metadata(info, vid):
                 chapters=[[int(float(c.get('start_time') or 0) * 1000), str(c.get('title') or '')[:80]]
                           for c in (info.get('chapters') or [])[:100]])
 
+
+# ---------------------------------------------------------------- separate tracks
+# VK also offers H.264 and AAC as separate fragmented MP4 files (its DASH manifest), as YouTube does. The sound is ~1 MB a
+# minute, so all of it is here long before the picture: the player never waits for the whole video, and nothing is
+# transcoded on the head unit. The combined file below is for the videos without such tracks.
+PATIENCE = 90          # s without a byte (a tunnel) before a track gives up; until then it goes on from the same byte
+HEAD_MIN_MS = 15000    # audio.head.m4a covers at least this,
+HEAD_MARGIN = 2.5      # ... and this many times the estimated time the rest of the sound takes
+VIDEO_AHEAD_MS = 12000 # the picture waits here until the sound can start: both share one uplink
+MEDIA_MAX = 2 * 1024 ** 3
+RATE_MAX_S = 1800      # a measured download speed is used this long
+
+
+class Remote:
+    """One HTTPS file, read in order. A dropped or silent connection is opened again at the same byte."""
+
+    def __init__(self, track, patience=None, timeout=12):
+        self.url, self.headers = track['url'], dict(track.get('http_headers') or {}, **{'Accept-Encoding': 'identity'})
+        self.patience, self.timeout = PATIENCE if patience is None else patience, timeout
+        self.ctx = base.tls_ctx()
+        self.pos, self.total, self.busy, self.lost_at, self.tries = 0, None, 0.0, None, 0
+        self.response = None
+        self.open()
+
+    def open(self):
+        request = urllib.request.Request(self.url, headers=dict(self.headers, Range='bytes=%d-' % self.pos))
+        response = urllib.request.urlopen(request, timeout=self.timeout, context=self.ctx)
+        found = re.fullmatch(r'bytes (\d+)-\d+/(\d+)', response.headers.get('Content-Range') or '')
+        if response.status != 206 or not found or int(found[1]) != self.pos or self.total not in (None, int(found[2])):
+            response.close()
+            raise ValueError('VK media range refused')
+        self.response, self.total = response, int(found[2])
+
+    def lost(self, error):
+        self.close()
+        now = time.monotonic()
+        if self.lost_at is None:
+            self.lost_at, self.tries = now, 0
+            print('VK: connection lost at %d of %d (%s), going on' % (self.pos, self.total, type(error).__name__), file=sys.stderr, flush=True)
+        if now - self.lost_at >= self.patience:
+            raise OSError('VK connection timed out')
+        time.sleep(min(0.25 * 2 ** self.tries, 5) if self.tries else 0)  # the first time at once
+        self.tries += 1
+
+    def read(self, size):
+        """Exactly size bytes, fewer only at the end of the file."""
+        out, began = bytearray(), time.monotonic()
+        while len(out) < size and self.pos < self.total:
+            try:
+                if self.response is None:
+                    self.open()
+                data = self.response.read(min(size - len(out), 65536))
+                if not data:
+                    raise OSError('short read')
+            except urllib.error.HTTPError as error:
+                error.close()
+                if error.code < 500 and error.code != 429:
+                    raise OSError('VK media HTTP %d' % error.code) from None  # the link expired: a new extraction
+                self.lost(error)
+                continue
+            except (OSError, http.client.HTTPException) as error:
+                self.lost(error)
+                continue
+            self.lost_at = None
+            self.pos += len(data)
+            out += data
+        self.busy += time.monotonic() - began
+        return bytes(out)
+
+    def close(self):
+        if self.response is not None:
+            self.response.close()
+            self.response = None
+
+
+def rate_file(a):
+    return Path(a.cache_dir) / 'rate.json'
+
+
+def load_rate(a):
+    """The last download speed in kbit/s, None when there is no recent one."""
+    try:
+        value = json.loads(rate_file(a).read_text(encoding='utf8'))
+        return float(value['kbps']) if 0 <= time.time() - value['at'] < RATE_MAX_S else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_rate(a, stream):
+    if stream.busy < 2 or stream.pos < 1 << 20:
+        return  # too short to say anything
+    try:
+        temp = rate_file(a).with_suffix('.tmp')
+        temp.write_text(json.dumps(dict(kbps=round(stream.pos * 8 / stream.busy / 1000), at=time.time())), encoding='utf8')
+        os.replace(temp, rate_file(a))
+    except OSError:
+        pass
+
+
+def pick_tracks(info, height, rate=None):
+    """(H.264 track, AAC-LC track) or None. height is the quality's name, so a vertical video counts its short side.
+    rate (kbit/s): the best quality that downloads faster than it plays, else the smallest from 360 up."""
+    plain = [f for f in info.get('formats') or [] if str(f.get('url') or '').startswith('https://')
+             and f.get('protocol') in (None, 'https') and not f.get('fragments') and not f.get('has_drm')]
+    side = lambda f: min(f.get('width') or f.get('height') or 0, f.get('height') or 0)
+    video = [f for f in plain if f.get('ext') == 'mp4' and f.get('acodec') == 'none'
+             and str(f.get('vcodec') or '').startswith('avc1') and 0 < side(f) <= height]
+    audio = [f for f in plain if f.get('ext') == 'm4a' and f.get('vcodec') == 'none'
+             and str(f.get('acodec') or '').startswith('mp4a.40.2')]
+    if not video or not audio:
+        return None
+    video.sort(key=lambda f: (side(f), f.get('tbr') or 0))
+    best = video[-1]
+    if rate:
+        watchable = [f for f in video if side(f) >= 360] or video[-1:]
+        fits = [f for f in watchable if f.get('tbr') and f['tbr'] * 1.2 + 140 <= rate]
+        best = fits[-1] if fits else watchable[0]
+    audio.sort(key=lambda f: f.get('tbr') or 0)
+    return best, next((f for f in reversed(audio) if (f.get('tbr') or 0) <= 160), audio[0])
+
+
+@contextlib.contextmanager
+def split_only():
+    """yt-dlp reads up to five manifests a video, one after another; the separate tracks need one."""
+    try:
+        from yt_dlp.extractor.vk import VKIE
+        mpd = VKIE._extract_mpd_formats_and_subtitles
+    except (ImportError, AttributeError):
+        yield
+        return
+    VKIE._extract_m3u8_formats_and_subtitles = lambda self, *args, **kw: ([], {})
+    VKIE._extract_mpd_formats_and_subtitles = lambda self, *args, **kw: (
+        mpd(self, *args, **kw) if kw.get('mpd_id', 'dash_sep') == 'dash_sep' else ([], {}))
+    try:
+        yield
+    finally:
+        del VKIE._extract_m3u8_formats_and_subtitles, VKIE._extract_mpd_formats_and_subtitles
+
+
+def split_info(yt_dlp, a):
+    with split_only(), yt_dlp.YoutubeDL(params(a)) as ydl:
+        info = ydl.extract_info('https://vkvideo.ru/video' + a.id, download=False, process=False)
+        # process=False leaves these out, and VK ties a link to the browser that asked for it (HTTP 400 without)
+        for f in info.get('formats') or []:
+            f['http_headers'] = dict(ydl.params.get('http_headers') or {}, **(f.get('http_headers') or {}))
+        return info
+
+
+def load_info(path, vid):
+    """What `extract` (the prefetch) left for this video, if fresh."""
+    try:
+        if path and time.time() - os.path.getmtime(path) < base.INFO_MAX_S:
+            info = json.loads(Path(path).read_text(encoding='utf8'))
+            if info.get('id') == vid and info.get('formats'):
+                return info
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def check_space(folder):
+    if shutil.disk_usage(folder).free < base.MIN_FREE:
+        raise OSError('Недостаточно свободного места на MGU (storage almost full)')
+
+
+def fetch_audio(stream, folder, meta, ready):
+    """The AAC file as it comes; its beginning (audio.head.m4a) once the rest is sure to arrive before that ends."""
+    source, part, head_part = folder / 'audio.src.m4a', folder / 'audio.m4a.part', folder / 'audio.head.m4a.part'
+    tags = base.tags_udta(meta['title'], meta['channel'], None)
+    length, began, tick, try_at, head = (meta['duration_s'] or 0) * 1000, time.monotonic(), base.Throttle(), 0, False
+    try:
+        with open(source, 'wb') as out:
+            while data := stream.read(65536):
+                out.write(data)
+                if tick():
+                    base.emit(ev='audio', pct=min(99, stream.pos * 100 // stream.total))
+                if head or not length or stream.pos >= stream.total:
+                    continue
+                have = length * stream.pos / stream.total
+                rest = (stream.total - stream.pos) * (time.monotonic() - began) / stream.pos
+                if have < max(HEAD_MIN_MS, HEAD_MARGIN * 1000 * rest, try_at):
+                    continue
+                try_at = have + 5000
+                out.flush()
+                try:
+                    made = base.flatten_m4a(source, head_part, limit=stream.pos, udta=tags)
+                except (ValueError, struct.error):
+                    continue
+                if made and made[1] >= HEAD_MIN_MS * 0.9:
+                    os.replace(head_part, folder / 'audio.head.m4a')
+                    head = True
+                    base.emit(ev='audio_head', ms=made[1], bytes=made[0])
+                    ready.set()
+        size, ms = base.flatten_m4a(source, part, udta=tags)
+        if ms and length and ms + 3000 < length:
+            raise ValueError('audio track too short')
+        os.replace(part, folder / 'audio.m4a')
+        base.emit(ev='audio_ready', bytes=size)
+    finally:
+        for file in (source, part, head_part):
+            file.unlink(missing_ok=True)
+
+
+def fetch_split(a, streams, folder, meta):
+    video, audio = streams
+    (folder / 'meta.json').write_text(json.dumps(meta, ensure_ascii=False), encoding='utf8')
+    base.emit(ev='meta', title=meta['title'], duration_s=meta['duration_s'], chapters=meta['chapters'], split=True)
+    ready, failed, length = threading.Event(), [], (meta['duration_s'] or 0) * 1000
+
+    def sound():
+        try:
+            fetch_audio(audio, folder, meta, ready)
+        except Exception as error:
+            failed.append(error)
+        finally:
+            ready.set()
+
+    def progress(ms, frames, size):
+        check_space(folder)
+        base.emit(ev='video', ms=ms, frames=frames, bytes=size, pct=min(100, round(ms * 100 / length)) if length else 0)
+        if ms >= VIDEO_AHEAD_MS and not ready.is_set():
+            ready.wait(60)
+        if failed:
+            raise failed[0]
+
+    worker = threading.Thread(target=sound, daemon=True)
+    worker.start()
+    try:
+        base.demux_video(video, str(folder), meta['duration_s'], progress)
+        worker.join()
+        if failed:
+            raise failed[0]
+        if not base.validate(str(folder / 'index.bin'), str(folder / 'video.h264')):
+            raise ValueError('empty video track')
+    except (ValueError, struct.error, IndexError) as error:
+        raise ValueError('split: %s' % error)  # not the network: the daemon asks for the combined file
+    finally:
+        save_rate(a, video)
+        video.close()
+    base.emit(ev='done')
+
+
+def try_split(yt_dlp, a, folder):
+    """False when VK offers no separate tracks for this video."""
+    info, failures = load_info(a.info, a.id), 0
+    cached = info is not None
+    while True:
+        try:
+            info = info or split_info(yt_dlp, a)
+            tracks = pick_tracks(info, a.height, load_rate(a) if a.auto else None)
+            if not tracks and not cached:
+                return False
+            if tracks:
+                meta = metadata(info, a.id)
+                with ThreadPoolExecutor(2) as pool:
+                    streams = list(pool.map(Remote, tracks))
+                break
+        except Exception as error:  # one lost request must not send the video down the slow path
+            print('VK: separate tracks: %s: %s' % (type(error).__name__, re.sub(r'https?://\S+', '[url]', str(error))[:200]), file=sys.stderr, flush=True)
+            failures += not cached
+            if failures == 2:
+                return False  # the combined file extracts again, and reports what is wrong with the video
+            if not cached:
+                time.sleep(0.5)
+        info, cached = None, False  # (the prefetch's links may no longer work: another network)
+    if sum(s.total for s in streams) > MEDIA_MAX:
+        raise ValueError('VK media size limit')
+    print('VK: separate tracks, %dp %d kbit/s' % (min(tracks[0].get('width') or 9999, tracks[0]['height']), tracks[0].get('tbr') or 0), file=sys.stderr, flush=True)
+    fetch_split(a, streams, folder, meta)
+    return True
+
+
+# ---------------------------------------------------------------- combined file
 
 def prepare_media(source, folder, meta, ffmpeg=FFMPEG):
     """Same files/events consumed by RideTube's unchanged playback state machine."""
@@ -163,10 +441,11 @@ def prepare_stream(source, folder, meta, ffmpeg=FFMPEG, prefix=b''):
     head_sent = False
     next_check = 12000
     content_length = getattr(source, 'headers', {}).get('Content-Length')
+    began, received = time.monotonic(), len(prefix)
 
     def feed():
+        nonlocal received
         try:
-            received = len(prefix)
             with child.stdin:
                 child.stdin.write(prefix)
                 while chunk := source.read(128 * 1024):
@@ -187,6 +466,11 @@ def prepare_stream(source, folder, meta, ffmpeg=FFMPEG, prefix=b''):
         if head_sent or ms < next_check:
             return
         next_check = ms + 2000
+        if content_length and received:
+            # the whole sound ends with the whole file: start only when that comes before the head runs out
+            rest = (int(content_length) - received) * (time.monotonic() - began) / received
+            if ms < HEAD_MARGIN / 2 * 1000 * rest:
+                return
         try:
             result = base.flatten_m4a(audio_frag, head_part, limit=audio_frag.stat().st_size, udta=tags)
         except (OSError, ValueError, struct.error):
@@ -284,6 +568,8 @@ def extract(a, download=False):
         p['progress_hooks'] = [hook]
     with yt_dlp.YoutubeDL(p) as ydl:
         url = 'https://vkvideo.ru/video' + a.id
+        if download and not a.combined and try_split(yt_dlp, a, folder):
+            return
         if download and a.early:
             if try_stream(ydl, url, folder, a.id, a.height):
                 return
@@ -291,10 +577,10 @@ def extract(a, download=False):
                 (folder / name).unlink(missing_ok=True)
             base.emit(ev='stream_reset')
             print('VK: using full download', file=sys.stderr, flush=True)
-        info = ydl.extract_info(url, download=download)
+        info = ydl.extract_info(url, download=True) if download else split_info(yt_dlp, a)
         meta = metadata(info, a.id)
         if not download:
-            Path(a.dir).parent.mkdir(parents=True, exist_ok=True)
+            base.info_dir(a.dir)
             temp = a.dir + '.tmp'
             Path(temp).write_text(json.dumps(ydl.sanitize_info(info)), encoding='utf8')
             os.replace(temp, a.dir)
@@ -348,6 +634,9 @@ def main(argv=None):
     ap.add_argument('--lease', default=base.LEASE); ap.add_argument('--node', default=base.NODE)
     ap.add_argument('--pyz'); ap.add_argument('--info'); ap.add_argument('--avc1', action='store_true')
     ap.add_argument('--early', action='store_true')
+    ap.add_argument('--auto', action='store_true', help='quality by the last measured download speed')
+    ap.add_argument('--combined', action='store_true', help='skip the separate tracks')
+    ap.add_argument('--request')
     ap.add_argument('--json', action='store_true'); ap.add_argument('--no-cert-time', action='store_true')
     ap.add_argument('--releases')
     a = ap.parse_args(argv)
@@ -356,7 +645,7 @@ def main(argv=None):
     if a.cmd == 'web':
         base.install_dns(a.lease)
         from webguest import Guest
-        request = json.loads(sys.stdin.read(4097))
+        request = json.loads(a.request or sys.stdin.read(4097))
         yt = base.load_ytdlp(a.pyz, a.cache_dir)
         print(json.dumps(Guest(yt, a.cache_dir).call(request.get('operation'), request.get('q',''))), flush=True)
         return
@@ -388,9 +677,14 @@ def main(argv=None):
         base.install_dns(a.lease); return base.request_cmd()
     if a.cmd == 'check': return check(a)
     if a.cmd == 'serve':
+        # the slow part of every job on the car's CPU: yt-dlp, its VK extractor and the CA bundle
+        yt = base.load_ytdlp(a.pyz, a.cache_dir)
+        from yt_dlp.extractor.vk import VKIE  # noqa: F401
+        yt.YoutubeDL({'quiet': True}).close()
+        base.tls_ctx()
         base.emit(ev='warm')
         job = json.loads(sys.stdin.readline())
-        if not isinstance(job,list) or not job or job[0] not in ('fetch','extract'): raise ValueError('bad job')
+        if not isinstance(job,list) or not job or job[0] not in ('fetch','extract','web'): raise ValueError('bad job')
         return main(job)
     if a.height not in (360,480,720) or not a.dir: raise ValueError('Некорректные параметры воспроизведения')
     return extract(a, a.cmd == 'fetch')

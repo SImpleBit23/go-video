@@ -1,5 +1,25 @@
 # Changelog
 
+## Go Video 0.1.6
+
+Playback:
+- VK's separate H.264 and AAC tracks are used instead of the combined file. Before, the sound after the first ~15 s came
+  only with the end of the whole download, so the player stopped there: for minutes on a long video. The combined file
+  stays for videos without separate tracks, and then starts only once its sound will not run out.
+- Nothing is transcoded on the head unit for these videos.
+- A lost connection goes on from the same byte (up to 90 s without network) instead of starting the download again.
+- Auto quality follows the last measured download speed (not under 360p while there is a choice).
+- Playback starts on 4 s of picture, not 6. The log says how long each start took (`play <id>: started after N ms`).
+
+Speed:
+- The stream lookup made while a tile is focused is now really used, and the waiting helper has yt-dlp loaded.
+- The catalog and search use that helper too. The guest session is kept for as long as VK grants it (a day), the site's
+  configuration for a week: no more 3 MB of scripts every ten minutes.
+
+Fixed:
+- Home failed on the head unit's Node 8 (`Promise.finally`), and that internal error stopped the playing video.
+- Downloads report their progress.
+
 ## App 0.6.0 and service 0.5.0
 
 You can now download videos and watch them with no internet.

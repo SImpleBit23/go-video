@@ -11,14 +11,42 @@ class Guest:
         from yt_dlp.extractor.vk import VKIE
         self.ie = VKIE(yt.YoutubeDL({'quiet': True, 'no_warnings': True, 'socket_timeout': 15, 'retries': 0}))
         self.file = Path(cache) / 'vk-guest.json'
+        self.config_file = Path(cache) / 'vk-guest-config.json'
 
-    def session(self):
+    @staticmethod
+    def load(file, key):
         try:
-            value = json.loads(self.file.read_text(encoding='utf8'))
-            if value['until'] > time.time() + 30 and isinstance(value['token'], str):
+            value = json.loads(file.read_text(encoding='utf8'))
+            if time.time() + 30 < value['until'] < time.time() + 8 * 86400 and isinstance(value[key], str) and isinstance(value['version'], str):
                 return value
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        return None
+
+    @staticmethod
+    def save(file, value):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        temp = file.with_suffix('.tmp')
+        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf8') as f:
+            json.dump(value, f)
+        os.replace(temp, file)
+        return value
+
+    def session(self):
+        value = self.load(self.file, 'token')
+        if value:
+            return value
+        # The site's configuration is ~3 MB of scripts: kept a week, read again as soon as VK refuses it.
+        known = self.load(self.config_file, 'secret')
+        if known:
+            try:
+                return self.login(known['secret'], known['version'])
+            except Exception:
+                self.config_file.unlink(missing_ok=True)
+        return self.login(*self.config())
+
+    def config(self):
         html = self.ie._download_webpage(HOME, 'guest')
         # Read the website's current public guest configuration instead of shipping its secret.
         scripts = re.findall(r'<script[^>]+src="(https://st\.vkvideo\.ru/[^"<>]+\.js)"', html)
@@ -33,6 +61,10 @@ class Guest:
                 break
         if not secret:
             raise ValueError('VK изменил гостевой веб-клиент. Требуется обновление Go Video.')
+        self.save(self.config_file, dict(secret=secret, version=version, until=time.time() + 7 * 86400))
+        return secret, version
+
+    def login(self, secret, version):
         response = self.ie._download_json('https://login.vk.ru/?act=get_anonym_token', 'guest-login',
             data=urlencode(dict(client_id=CLIENT, client_secret=secret,
                 scopes='audio_anonymous,video_anonymous,photos_anonymous,profile_anonymous',
@@ -42,14 +74,10 @@ class Guest:
         token = data.get('access_token')
         if not isinstance(token, str) or not token:
             raise ValueError('VK не выдал гостевую сессию. Повторите позже.')
-        value = dict(token=token, until=time.time() + 600, version=version)
-        self.file.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.file.with_suffix('.tmp')
-        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, 'w', encoding='utf8') as f:
-            json.dump(value, f)
-        os.replace(temp, self.file)
-        return value
+        # VK says how long the token lasts (a day). A head unit clock that is off: ten minutes, as before.
+        now, until = time.time(), data.get('expired_at')
+        until = until if isinstance(until, int) and now + 600 < until < now + 2 * 86400 else now + 600
+        return self.save(self.file, dict(token=token, until=until, version=version))
 
     def call(self, operation, q=''):
         if operation not in ('catalog', 'search'):

@@ -25,7 +25,7 @@ const MEDIA_FILES = ['audio.m4a', 'index.bin', 'video.h264'];
 const VIDEO_DIR_MODE = 0o711;
 // thumb.rgba length -> [w, h]: 160x90 in caches from older proxies, 320x180 since 0.1.6
 const THUMB_SIZES = { 57600: [160, 90], 230400: [320, 180] };
-const VERSION = '0.1.5';   // component.json's (test_ytd.js checks): sent with a log report
+const VERSION = '0.1.6';   // component.json's (test_ytd.js checks): sent with a log report
 // the day this build was released (UTC), bumped with VERSION at each release (tools/release.py refuses one in the
 // future). A head unit clock before it is provably wrong: only then does TLS skip the certificate dates (certTime)
 const BUILT = '2026-11-21';
@@ -70,7 +70,7 @@ function defaults() {
         fetchCmd: [process.execPath, '--max-http-header-size=65536', __filename, '--fetch'],
         fetcher: ['/var/opt/mgu-python/current/bin/python3', '-I', path.join(here, 'vkfetch.py')],
         thumbCmd: ['/var/opt/jap-node22/current/bin/node', path.join(here, 'thumb.js')],
-        startVideoMs: 6000,  // video fetched ahead before playback starts (later the buffering pause covers a slow link)
+        startVideoMs: 4000,  // video fetched ahead before playback starts (later the buffering pause covers a slow link)
         fetchRetryMs: [3000, 8000], // a fetch failing before playback (the network): tried again after these waits
         h264Only: true, // internal escape hatch: never VP9 (ytfetch.py --avc1)
         spare: true,         // keep a ytfetch.py serve (yt-dlp loaded) waiting while the app is in use
@@ -2439,12 +2439,12 @@ Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, resto
     const mb = readFetchFile(path.join(dir, 'meta.json'), (n) => n <= META_MAX);
     let chapters;
     try { chapters = mb ? JSON.parse(mb.toString('utf8')).chapters : undefined; } catch (e) { /* none */ }
-    this.cur = { id: id, title: meta0.title, durationMs: meta0.duration_s > 0 ? meta0.duration_s * 1000 : undefined, dir: dir, rect: rect, fill: fill, gen: gen, height: qualityHeight(quality, readJson(this.opts.leaseFile)),
+    this.cur = { id: id, title: meta0.title, durationMs: meta0.duration_s > 0 ? meta0.duration_s * 1000 : undefined, dir: dir, rect: rect, fill: fill, gen: gen, height: qualityHeight(quality, readJson(this.opts.leaseFile)), auto: [360, 480, 720].indexOf(Number(quality)) < 0,
         skip: Array.isArray(skip) ? skip.filter((x) => typeof x === 'string') : null, chapters: chapters };
     const was = this.positions()[id];
     // where it was left (here, else YouTube's own position the tile carried: at): seek there on the first tick
     if (!restore && !own.sought) own.ms = !this.opts.resume ? 0 : was ? (!was.done && was.ms > 10000 ? was.ms : 0) : (Number(at) > 10000 ? Math.floor(Number(at)) : 0);
-    this.posAt = Date.now();
+    const askedAt = this.posAt = Date.now();
     this.pct = 0;
     this.fetchedMs = Infinity;
     this.head = null;
@@ -2462,7 +2462,7 @@ Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, resto
         this.fullReady = false;
         this.setState('preparing');
         const waits = this.opts.fetchRetryMs || [];
-        let vp9Again = false;
+        let vp9Again = false, splitAgain = false;
         for (let k = 0; ; k++) {
             try {
                 const x = this.extracting;   // its lookup is nearly there: wait for it rather than redo it
@@ -2473,6 +2473,7 @@ Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, resto
             } catch (e) {
                 if (gen !== this.gen) return undefined;
                 if (/^vp9:/.test(e.message) && !vp9Again) { vp9Again = true; k--; continue; } // again at once, as H.264
+                if (/^split:/.test(e.message) && !splitAgain) { splitAgain = true; k--; continue; } // again at once, the combined file
                 // the video itself refused (gone, private, members, age): no retry; else the network, maybe back soon
                 if (k >= waits.length || PERMANENT_RE.test(e.message)) {
                     if (!PERMANENT_RE.test(e.message)) this.ytdlpSoon();   // after the retries: maybe a YouTube change
@@ -2526,6 +2527,7 @@ Daemon.prototype.play = async function (id, rect, fill, at, quality, skip, resto
     this.ticking = true;
     this.spawnYtdec(null);
     this.setState('playing');
+    this.log('play ' + id + ': started after ' + (Date.now() - askedAt) + ' ms' + (this.head ? ' on ' + this.head.ms + ' ms of sound' : ''));
     if (this.head && this.fullReady) await this.switchToFull(); // audio.m4a came during the connect
     return undefined;
 };
@@ -2644,7 +2646,7 @@ Daemon.prototype.fetchVideo = function (id, dir, how) {
             this.chownFetch(dir);
         }
         const info = !how && this.freshInfo(id) ? ['--info', this.infoFile(id)] : [];
-        const child = this.spawnJob(['fetch', '--cache-dir', this.ytc(), '--height', String(this.cur.height || 720)].concat(!how ? ['--early'] : [], this.avc1Only ? ['--avc1'] : [], info, this.pyzArgs(), ['--', id, dir]));
+        const child = this.spawnJob(['fetch', '--cache-dir', this.ytc(), '--height', String(this.cur.height || 720)].concat(!how ? ['--early'] : [], this.cur.auto ? ['--auto'] : [], this.combinedId === id ? ['--combined'] : [], this.avc1Only ? ['--avc1'] : [], info, this.pyzArgs(), ['--', id, dir]));
         this.fetcher = child;
         this.preparing = id;
         this.fetchedMs = 0;
@@ -2685,6 +2687,7 @@ Daemon.prototype.fetchVideo = function (id, dir, how) {
                 if (m.title) this.cur.title = String(m.title);
                 if (m.duration_s > 0) this.cur.durationMs = m.duration_s * 1000;
                 if (Array.isArray(m.chapters)) this.cur.chapters = m.chapters;
+                this.cur.split = m.split === true;   // separate tracks: the fetcher goes on by itself after a lost connection
             } else if (m.ev === 'audio') pct(0.7 * (Number(m.pct) || 0));
             else if (m.ev === 'audio_head' && Number(m.ms) > 0) { if (head === null) { head = Number(m.ms); pct(70); } }
             else if (m.ev === 'audio_ready') {
@@ -2713,6 +2716,7 @@ Daemon.prototype.fetchVideo = function (id, dir, how) {
             else if (m.ev === 'done') done = true;
             else if (m.ev === 'error') {
                 err = String(m.msg);
+                if (/^split:/.test(err)) { this.combinedId = id; this.log('fetch: ' + err + ' - the combined file for this video'); }
                 // "vp9: ..." = a VP9 stream it could not read: H.264 from now on (play fetches again at once)
                 if (/^vp9:/.test(err) && !this.avc1Only) { this.setAvc1(); this.log('fetch: ' + err + ' - H.264 only from now on'); }
             }
@@ -3175,7 +3179,7 @@ Daemon.prototype.ytdecCodec = function (child) {
     return this.refetch(c.height, c.height).catch((e) => this.log('h264 again: ' + e));
 };
 Daemon.prototype.watchdog = function () {
-    if (this.cur && this.headWait && this.fetcher && !this.fullReady && this.streamProgressAt
+    if (this.cur && !this.cur.split && this.headWait && this.fetcher && !this.fullReady && this.streamProgressAt
         && Date.now() - this.streamProgressAt >= this.opts.streamStallMs) {
         this.streamProgressAt = 0;
         this.fallbackStream().catch((e) => this.log(e));

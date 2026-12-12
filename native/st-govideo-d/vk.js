@@ -116,14 +116,16 @@ class VKAccount {
     }
     webRequest(operation, q) {
         return new Promise((resolve,reject)=>{
-            const child=this.d.spawnFetchUid(this.d.opts.fetcher,['web','--cache-dir',this.d.ytc(),'--lease',this.d.opts.leaseFile].concat(this.d.pyzArgs()),true);
+            const job=['web','--cache-dir',this.d.ytc(),'--lease',this.d.opts.leaseFile].concat(this.d.pyzArgs()),request=JSON.stringify({operation,q:q||''});
+            // a warm helper (yt-dlp loaded) answers at once; it gets the request in its job, on stdin like the cold one
+            const warm=this.d.spare && this.d.spare.warm,child=warm?this.d.spawnJob(job.concat(['--request',request])):this.d.spawnFetchUid(this.d.opts.fetcher,job,true);
             let output='',done=false;
             const finish=(err,value)=>{if(done)return;done=true;clearTimeout(timer);if(err){try{child.kill('SIGKILL');}catch(e){}reject(Object.assign(err,{userMessage:'Не удалось загрузить каталог VK. Проверьте интернет и повторите запрос.'}));}else resolve(value);};
             const timer=setTimeout(()=>finish(new Error('VK web timeout')),60000);
             child.stdout.on('data',b=>{output+=b.toString('utf8');if(Buffer.byteLength(output)>8*1024*1024)finish(new Error('VK response too large'));});
             child.on('error',()=>finish(new Error('VK helper unavailable')));
-            child.on('close',code=>{let value;try{value=JSON.parse(output);}catch(e){}if(code||!value||!Array.isArray(value.items))finish(new Error('VK web failed'));else finish(null,value);});
-            child.stdin.on('error',()=>{});child.stdin.end(JSON.stringify({operation,q:q||''}));
+            child.on('close',code=>{let value;try{value=JSON.parse(output.trim().split('\n').pop());}catch(e){}if(code||!value||!Array.isArray(value.items))finish(new Error('VK web failed'));else finish(null,value);if(warm)this.d.keepWarm();});
+            if(!warm){child.stdin.on('error',()=>{});child.stdin.end(request);}
         });
     }
     json() { return Promise.reject(new Error('YouTube request unavailable in VK provider')); }
@@ -195,7 +197,7 @@ class VKAccount {
                     catch (e) { this.d.log('VK: could not write catalog cache'); }
                 }
                 return items;
-            }).finally(() => { this.homeRefresh = null; });
+            }).then((v) => { this.homeRefresh = null; return v; }, (e) => { this.homeRefresh = null; throw e; });   // (Node 8: no finally)
         }
         try {
             const fresh = await this.homeRefresh;
